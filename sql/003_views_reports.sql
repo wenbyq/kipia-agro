@@ -7,9 +7,27 @@ DROP VIEW IF EXISTS
     v_report_by_departments,
     v_verification_schedule,
     v_depreciation,
+    v_equipment_measurements,
     v_last_verification,
     v_current_status
 CASCADE;
+
+-- ============================================================================
+-- 0. Сводка всех измеряемых параметров прибора в одну строку (STRING_AGG)
+-- ============================================================================
+CREATE VIEW v_equipment_measurements AS
+SELECT
+    equipment_id,
+    COUNT(*)::int AS metrics_count,
+    STRING_AGG(
+        parameter_name || ': ' || TRIM_SCALE(range_min)::text || '..'
+        || TRIM_SCALE(range_max)::text || ' ' || unit
+        || COALESCE(' (кл. ' || TRIM_SCALE(accuracy_class)::text || ')', ''),
+        '; '
+        ORDER BY id
+    ) AS measurement_summary
+FROM equipment_measurements
+GROUP BY equipment_id;
 
 -- ============================================================================
 -- 1. Актуальный статус каждого прибора (самая свежая запись из журнала статусов)
@@ -49,8 +67,8 @@ WITH base AS (
         e.equipment_type_id,
         t.name AS type_name,
         t.units,
-        e.measurement_range,
-        e.accuracy_class,
+        COALESCE(em.metrics_count, 0) AS metrics_count,
+        COALESCE(em.measurement_summary, 'Не указаны') AS measurement_range,
         cs.department_id,
         COALESCE(d.name, 'Не закреплён') AS department_name,
         cs.employee_id,
@@ -68,6 +86,7 @@ WITH base AS (
         ) AS months_in_use
     FROM equipment e
     JOIN equipment_types t ON e.equipment_type_id = t.id
+    LEFT JOIN v_equipment_measurements em ON em.equipment_id = e.id
     LEFT JOIN v_current_status cs ON cs.equipment_id = e.id
     LEFT JOIN departments d       ON cs.department_id = d.id
     LEFT JOIN employees emp       ON cs.employee_id = emp.id
@@ -81,8 +100,8 @@ SELECT
     equipment_type_id,
     type_name,
     units,
+    metrics_count,
     measurement_range,
-    accuracy_class,
     department_id,
     department_name,
     employee_id,

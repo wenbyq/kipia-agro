@@ -2,8 +2,14 @@
 
 from datetime import date
 
+import pandas as pd
 import streamlit as st
-from db import execute_query, fetch_df
+from db import (
+    create_equipment_with_measurements,
+    delete_equipment_cascade_safe,
+    execute_query,
+    fetch_df,
+)
 
 STATUS_OPTIONS = ["В использовании", "На поверке", "В ремонте", "На складе", "Списано"]
 VERIFICATION_RESULTS = ["Годен", "Не годен", "На поверке"]
@@ -248,19 +254,129 @@ def show_types():
         st.dataframe(df, hide_index=True)
 
 
+@st.dialog("Добавить прибор КИПиА", width="large")
+def _add_equipment_dialog(types_df, depts_df, emps_df):
+    """Диалог добавления прибора вместе с произвольным числом измеряемых параметров."""
+    c1, c2 = st.columns(2)
+    serial = c1.text_input("Заводской номер*", placeholder="AK-2026-2101", key="dlg_eq_serial")
+    model = c2.text_input("Модель прибора*", placeholder="АКИП-2101", key="dlg_eq_model")
+
+    c3, c4 = st.columns(2)
+    maker = c3.selectbox(
+        "Производитель",
+        MANUFACTURERS,
+        accept_new_options=True,
+        placeholder="Выберите или введите свой",
+        key="dlg_eq_maker",
+    )
+    type_id = c4.selectbox(
+        "Тип прибора",
+        types_df["id"].tolist(),
+        format_func=lambda x: types_df.loc[types_df["id"] == x, "name"].iloc[0],
+        key="dlg_eq_type",
+    )
+
+    c5, c6, c7, c8 = st.columns(4)
+    p_date = c5.date_input("Дата покупки", value=date.today(), key="dlg_eq_date")
+    cost = c6.number_input("Стоимость, ₽", min_value=0.0, value=15000.0, step=500.0, key="dlg_eq_cost")
+    life = c7.number_input("Срок службы, лет", min_value=1, value=8, step=1, key="dlg_eq_life")
+    hours = c8.number_input("Часов/сут", min_value=1.0, max_value=24.0, value=16.0, step=1.0, key="dlg_eq_hours")
+
+    c9, c10 = st.columns(2)
+    dept_id = c9.selectbox(
+        "Подразделение",
+        depts_df["id"].tolist(),
+        format_func=lambda x: depts_df.loc[depts_df["id"] == x, "name"].iloc[0],
+        key="dlg_eq_dept",
+    )
+    emp_id = c10.selectbox(
+        "Ответственный",
+        emps_df["id"].tolist(),
+        format_func=lambda x: emps_df.loc[emps_df["id"] == x, "name"].iloc[0],
+        key="dlg_eq_emp",
+    )
+
+    st.markdown("**Измеряемые параметры и диапазоны** *(нажмите «+» внизу таблицы, чтобы добавить канал)*")
+    starter_df = pd.DataFrame(
+        [
+            {
+                "Величина": "Напряжение постоянное",
+                "От": 0.0,
+                "До": 1000.0,
+                "Ед. изм.": "В",
+                "Кл. точности": 0.05,
+            }
+        ]
+    )
+    edited_df = st.data_editor(
+        starter_df,
+        num_rows="dynamic",
+        hide_index=True,
+        width="stretch",
+        key="dlg_eq_metrics",
+        column_config={
+            "Величина": st.column_config.TextColumn("Измеряемая величина*", width="large"),
+            "От": st.column_config.NumberColumn("От*", format="%.3f"),
+            "До": st.column_config.NumberColumn("До*", format="%.3f"),
+            "Ед. изм.": st.column_config.TextColumn("Ед. изм.*", width="small"),
+            "Кл. точности": st.column_config.NumberColumn("Кл. точности", min_value=0.001, format="%.3f"),
+        },
+    )
+
+    if st.button("Сохранить прибор", type="primary", width="stretch", key="dlg_eq_save"):
+        if not serial.strip() or not model.strip() or not (maker and str(maker).strip()):
+            st.error("Укажите заводской номер, модель и производителя.")
+            return
+
+        measurements = []
+        for idx, r in edited_df.iterrows():
+            p_name = "" if pd.isna(r.get("Величина")) else str(r.get("Величина")).strip()
+            unit = "" if pd.isna(r.get("Ед. изм.")) else str(r.get("Ед. изм.")).strip()
+            r_min = r.get("От")
+            r_max = r.get("До")
+            acc = r.get("Кл. точности")
+
+            # Пропускаем полностью пустые добавленные строки
+            if not p_name and not unit and pd.isna(r_min) and pd.isna(r_max):
+                continue
+            if not p_name or not unit or pd.isna(r_min) or pd.isna(r_max):
+                st.error(f"Строка {idx + 1}: заполните величину, границы «От»/«До» и единицу измерения.")
+                return
+            r_min_f = float(r_min)
+            r_max_f = float(r_max)
+            if r_min_f > r_max_f:
+                st.error(f"Строка {idx + 1}: нижняя граница «От» ({r_min_f}) не может быть больше «До» ({r_max_f}).")
+                return
+            acc_f = None if pd.isna(acc) else float(acc)
+            measurements.append((p_name, r_min_f, r_max_f, unit, acc_f))
+
+        if not measurements:
+            st.error("Добавьте хотя бы один измеряемый параметр.")
+            return
+
+        create_equipment_with_measurements(
+            (serial.strip(), int(type_id), model.strip(), str(maker).strip(),
+             p_date, float(cost), int(life), float(hours)),
+            measurements,
+            (int(dept_id), int(emp_id), p_date),
+        )
+        st.rerun()
+
+
 def show_equipment():
-    """5. Оборудование КИПиА."""
+    """5. Оборудование КИПиА (сводка всех измеряемых параметров прибора в одной строке)."""
     df = fetch_df(
         """
         SELECT e.id AS "ID", e.serial_number AS "Зав. №", e.manufacturer AS "Производитель",
                e.model_name AS "Модель", t.name AS "Тип прибора",
-               COALESCE(e.measurement_range, '') AS "Диапазон",
-               e.accuracy_class AS "Кл. точности",
+               COALESCE(em.metrics_count, 0) AS "Каналов",
+               COALESCE(em.measurement_summary, 'Не указаны') AS "Измеряемые параметры и диапазоны",
                TO_CHAR(e.purchase_date, 'DD.MM.YYYY') AS "Дата покупки",
                e.cost AS "Стоимость, ₽", e.lifespan_years AS "Срок, лет",
                e.daily_hours AS "Часов/сут"
         FROM equipment e
         JOIN equipment_types t ON e.equipment_type_id = t.id
+        LEFT JOIN v_equipment_measurements em ON em.equipment_id = e.id
         ORDER BY e.id
         """
     )
@@ -274,55 +390,8 @@ def show_equipment():
     h_title, h_add, h_edit = st.columns([4.6, 1.4, 1.6], vertical_alignment="center")
     h_title.subheader("Оборудование КИПиА")
 
-    with h_add.popover("Добавить", type="primary", width="stretch"):
-        with st.form("add_eq_form"):
-            serial = st.text_input("Заводской номер*", placeholder="OW-2026-0001")
-            model = st.text_input("Модель прибора*", placeholder="ОВЕН ДТС035")
-            maker = st.selectbox("Производитель", MANUFACTURERS)
-            type_id = st.selectbox(
-                "Тип прибора",
-                types_df["id"].tolist(),
-                format_func=lambda x: types_df.loc[types_df["id"] == x, "name"].iloc[0],
-            )
-            m_range = st.text_input("Диапазон измерений", placeholder="-50...+200 °C")
-            c1, c2 = st.columns(2)
-            acc = c1.number_input("Класс точности", min_value=0.001, value=0.5, format="%.3f")
-            p_date = c2.date_input("Дата покупки", value=date.today())
-            cost = c1.number_input("Стоимость, ₽", min_value=0.0, value=15000.0, step=500.0)
-            life = c2.number_input("Срок службы, лет", min_value=1, value=8, step=1)
-            hours = st.number_input("Наработка часов в сутки", min_value=1.0, max_value=24.0, value=16.0, step=1.0)
-            dept_id = c1.selectbox(
-                "Подразделение",
-                depts_df["id"].tolist(),
-                format_func=lambda x: depts_df.loc[depts_df["id"] == x, "name"].iloc[0],
-            )
-            emp_id = c2.selectbox(
-                "Ответственный",
-                emps_df["id"].tolist(),
-                format_func=lambda x: emps_df.loc[emps_df["id"] == x, "name"].iloc[0],
-            )
-            if st.form_submit_button("Сохранить прибор", type="primary"):
-                if serial.strip() and model.strip():
-                    new_id = execute_query(
-                        """
-                        INSERT INTO equipment (serial_number, equipment_type_id, model_name, manufacturer,
-                                               measurement_range, accuracy_class, purchase_date, cost, lifespan_years, daily_hours)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        RETURNING id
-                        """,
-                        (serial.strip(), int(type_id), model.strip(), maker, m_range.strip() or None,
-                         float(acc), p_date, float(cost), int(life), float(hours)),
-                    )
-                    execute_query(
-                        """
-                        INSERT INTO equipment_statuses (equipment_id, status, department_id, employee_id, assigned_at, comment)
-                        VALUES (%s, 'В использовании', %s, %s, %s, 'Ввод в эксплуатацию')
-                        """,
-                        (int(new_id), int(dept_id), int(emp_id), p_date),
-                    )
-                    st.rerun()
-                else:
-                    st.error("Укажите заводской номер и модель.")
+    if h_add.button("Добавить", type="primary", width="stretch", key="btn_open_add_eq"):
+        _add_equipment_dialog(types_df, depts_df, emps_df)
 
     with h_edit.popover("Изменить / удалить", width="stretch"):
         if not df.empty:
@@ -345,21 +414,108 @@ def show_equipment():
                     )
                     st.rerun()
                 if b2.form_submit_button("Удалить"):
-                    execute_query("DELETE FROM verification_histories WHERE equipment_id = %s", (int(sel_id),))
-                    execute_query("DELETE FROM equipment_statuses WHERE equipment_id = %s", (int(sel_id),))
-                    execute_query("DELETE FROM equipment WHERE id = %s", (int(sel_id),))
+                    delete_equipment_cascade_safe(int(sel_id))
                     st.rerun()
 
     with st.container(border=True):
-        search = st.text_input("Поиск по модели, заводскому номеру или производителю")
+        search = st.text_input("Поиск по модели, заводскому номеру, производителю или параметру")
         view_df = df
         if search.strip():
             mask = (
                 df["Модель"].str.contains(search, case=False, na=False)
                 | df["Зав. №"].str.contains(search, case=False, na=False)
                 | df["Производитель"].str.contains(search, case=False, na=False)
+                | df["Измеряемые параметры и диапазоны"].str.contains(search, case=False, na=False)
             )
             view_df = df[mask]
+        st.dataframe(view_df, hide_index=True)
+
+
+def show_measurements():
+    """6. Измеряемые параметры и диапазоны (8-я таблица equipment_measurements)."""
+    df = fetch_df(
+        """
+        SELECT m.id AS "ID",
+               e.id AS "ID прибора",
+               e.serial_number AS "Зав. №",
+               e.model_name AS "Модель",
+               m.parameter_name AS "Измеряемая величина",
+               m.range_min AS "От",
+               m.range_max AS "До",
+               m.unit AS "Ед. изм.",
+               m.accuracy_class AS "Кл. точности"
+        FROM equipment_measurements m
+        JOIN equipment e ON m.equipment_id = e.id
+        ORDER BY e.id, m.id
+        """
+    )
+    eq_df = fetch_df("SELECT id, serial_number, model_name FROM equipment ORDER BY id")
+
+    h_title, h_add, h_del = st.columns([4.4, 1.7, 1.5], vertical_alignment="center")
+    h_title.subheader("Измеряемые параметры")
+
+    with h_add.popover("Добавить параметр", type="primary", width="stretch"):
+        with st.form("add_metric_form"):
+            eq_id = st.selectbox(
+                "Прибор",
+                eq_df["id"].tolist(),
+                format_func=lambda x: f"#{x} — {eq_df.loc[eq_df['id'] == x, 'model_name'].iloc[0]}",
+            )
+            p_name = st.text_input("Измеряемая величина*", placeholder="Сопротивление")
+            c1, c2 = st.columns(2)
+            r_min = c1.number_input("От*", value=0.0, format="%.3f")
+            r_max = c2.number_input("До*", value=100.0, format="%.3f")
+            c3, c4 = st.columns(2)
+            unit = c3.text_input("Ед. изм.*", placeholder="Ом")
+            acc = c4.number_input("Кл. точности", min_value=0.001, value=0.5, format="%.3f")
+            if st.form_submit_button("Сохранить", type="primary"):
+                if not p_name.strip() or not unit.strip():
+                    st.error("Укажите величину и единицу измерения.")
+                elif float(r_min) > float(r_max):
+                    st.error("Нижняя граница «От» не может быть больше «До».")
+                else:
+                    execute_query(
+                        """
+                        INSERT INTO equipment_measurements (
+                            equipment_id, parameter_name, range_min, range_max, unit, accuracy_class
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        """,
+                        (int(eq_id), p_name.strip(), float(r_min), float(r_max), unit.strip(), float(acc)),
+                    )
+                    st.rerun()
+
+    with h_del.popover("Удалить параметр", width="stretch"):
+        if not df.empty:
+            del_id = st.selectbox(
+                "Канал измерения",
+                df["ID"].tolist(),
+                format_func=lambda x: (
+                    f"#{x} — {df.loc[df['ID'] == x, 'Модель'].iloc[0]}: "
+                    f"{df.loc[df['ID'] == x, 'Измеряемая величина'].iloc[0]} "
+                    f"({df.loc[df['ID'] == x, 'Ед. изм.'].iloc[0]})"
+                ),
+                key="del_metric",
+            )
+            if st.button("Подтвердить удаление", type="primary", key="btn_del_metric"):
+                execute_query("DELETE FROM equipment_measurements WHERE id = %s", (int(del_id),))
+                st.rerun()
+
+    with st.container(border=True):
+        f1, f2 = st.columns([2.2, 2.8])
+        eq_opts = ["Все"] + [f"#{r['id']} — {r['model_name']}" for _, r in eq_df.iterrows()]
+        sel_eq = f1.selectbox("Фильтр по прибору", eq_opts)
+        search = f2.text_input("Поиск по величине или ед. изм.", placeholder="Напряжение, мА, °C...")
+        view_df = df.drop(columns=["ID прибора"])
+        if sel_eq != "Все":
+            target_id = int(sel_eq.split(" ")[0].lstrip("#"))
+            view_df = df[df["ID прибора"] == target_id].drop(columns=["ID прибора"])
+        if search.strip():
+            mask = (
+                view_df["Измеряемая величина"].str.contains(search, case=False, na=False)
+                | view_df["Ед. изм."].str.contains(search, case=False, na=False)
+            )
+            view_df = view_df[mask]
         st.dataframe(view_df, hide_index=True)
 
 

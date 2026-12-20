@@ -46,15 +46,25 @@ CREATE TABLE equipment (
     equipment_type_id INTEGER REFERENCES equipment_types(id),
     model_name        VARCHAR(120) NOT NULL,
     manufacturer      VARCHAR(100) NOT NULL,
-    measurement_range VARCHAR(100),
-    accuracy_class    NUMERIC(6, 3),
     purchase_date     DATE NOT NULL,
     cost              NUMERIC(12, 2) NOT NULL,
     lifespan_years    INTEGER NOT NULL,
     daily_hours       NUMERIC(4, 1) DEFAULT 16
 );
 
--- 6. Статусы и закрепление приборов
+-- 6. Измеряемые параметры и диапазоны приборов (1:M к equipment, строгая 1НФ)
+CREATE TABLE equipment_measurements (
+    id             SERIAL PRIMARY KEY,
+    equipment_id   INTEGER NOT NULL REFERENCES equipment(id),
+    parameter_name VARCHAR(80) NOT NULL,
+    range_min      NUMERIC(12, 3) NOT NULL,
+    range_max      NUMERIC(12, 3) NOT NULL,
+    unit           VARCHAR(20) NOT NULL,
+    accuracy_class NUMERIC(6, 3),
+    CHECK (range_min <= range_max)
+);
+
+-- 7. Статусы и закрепление приборов
 CREATE TABLE equipment_statuses (
     id            SERIAL PRIMARY KEY,
     equipment_id  INTEGER REFERENCES equipment(id),
@@ -65,7 +75,7 @@ CREATE TABLE equipment_statuses (
     comment       TEXT
 );
 
--- 7. История поверок
+-- 8. История поверок
 CREATE TABLE verification_histories (
     id                 SERIAL PRIMARY KEY,
     equipment_id       INTEGER REFERENCES equipment(id),
