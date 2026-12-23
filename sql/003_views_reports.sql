@@ -17,17 +17,18 @@ CASCADE;
 -- ============================================================================
 CREATE VIEW v_equipment_measurements AS
 SELECT
-    equipment_id,
+    em.equipment_id,
     COUNT(*)::int AS metrics_count,
     STRING_AGG(
-        parameter_name || ': ' || TRIM_SCALE(range_min)::text || '..'
-        || TRIM_SCALE(range_max)::text || ' ' || unit
-        || COALESCE(' (кл. ' || TRIM_SCALE(accuracy_class)::text || ')', ''),
+        mp.name || ': ' || TRIM_SCALE(em.range_min)::text || '..'
+        || TRIM_SCALE(em.range_max)::text || ' ' || mp.unit
+        || COALESCE(' (кл. ' || TRIM_SCALE(em.accuracy_class)::text || ')', ''),
         '; '
-        ORDER BY id
+        ORDER BY em.id
     ) AS measurement_summary
-FROM equipment_measurements
-GROUP BY equipment_id;
+FROM equipment_measurements em
+JOIN measurement_parameters mp ON mp.id = em.parameter_id
+GROUP BY em.equipment_id;
 
 -- ============================================================================
 -- 1. Актуальный статус каждого прибора (самая свежая запись из журнала статусов)
@@ -66,7 +67,6 @@ WITH base AS (
         e.model_name,
         e.equipment_type_id,
         t.name AS type_name,
-        t.units,
         COALESCE(em.metrics_count, 0) AS metrics_count,
         COALESCE(em.measurement_summary, 'Не указаны') AS measurement_range,
         cs.department_id,
@@ -99,7 +99,6 @@ SELECT
     model_name,
     equipment_type_id,
     type_name,
-    units,
     metrics_count,
     measurement_range,
     department_id,
@@ -210,18 +209,28 @@ GROUP BY emp.id, p.last_name, p.first_name, p.middle_name, emp.position, d.name
 ORDER BY equipment_count DESC, emp.id;
 
 -- ============================================================================
--- 7. Сводный отчёт по группам / типам приборов
+-- 7. Сводный отчёт по группам / типам приборов (единицы выводятся динамически)
 -- ============================================================================
 CREATE VIEW v_report_by_types AS
+WITH type_units AS (
+    SELECT
+        e.equipment_type_id,
+        STRING_AGG(DISTINCT mp.unit, ', ' ORDER BY mp.unit) AS units
+    FROM equipment e
+    JOIN equipment_measurements em ON em.equipment_id = e.id
+    JOIN measurement_parameters mp ON mp.id = em.parameter_id
+    GROUP BY e.equipment_type_id
+)
 SELECT
     t.id,
     t.name AS type_name,
     t.verification_interval_months,
-    t.units,
+    COALESCE(tu.units, '—') AS units,
     COUNT(vd.id) AS equipment_count,
     COALESCE(SUM(vd.cost), 0) AS total_cost,
     COALESCE(SUM(vd.residual_cost), 0) AS total_residual_cost
 FROM equipment_types t
+LEFT JOIN type_units tu ON tu.equipment_type_id = t.id
 LEFT JOIN v_depreciation vd ON vd.equipment_type_id = t.id
-GROUP BY t.id, t.name, t.verification_interval_months, t.units
+GROUP BY t.id, t.name, t.verification_interval_months, tu.units
 ORDER BY equipment_count DESC, t.id;

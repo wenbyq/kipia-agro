@@ -65,15 +65,15 @@ def create_equipment_with_measurements(eq_params: tuple, measurements: list[tupl
             )
             new_id = int(cur.fetchone()[0])
 
-            for param_name, r_min, r_max, unit, acc in measurements:
+            for parameter_id, r_min, r_max, acc in measurements:
                 cur.execute(
                     """
                     INSERT INTO equipment_measurements (
-                        equipment_id, parameter_name, range_min, range_max, unit, accuracy_class
+                        equipment_id, parameter_id, range_min, range_max, accuracy_class
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s)
                     """,
-                    (new_id, param_name, r_min, r_max, unit, acc),
+                    (new_id, int(parameter_id), r_min, r_max, acc),
                 )
 
             cur.execute(

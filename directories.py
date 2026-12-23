@@ -3,6 +3,7 @@
 from datetime import date
 
 import pandas as pd
+import psycopg
 import streamlit as st
 from db import (
     create_equipment_with_measurements,
@@ -205,14 +206,17 @@ def show_employees():
 
 
 def show_types():
-    """4. Типы оборудования КИПиА."""
+    """4. Типы оборудования КИПиА (единицы измерения агрегируются из приборов)."""
     df = fetch_df(
         """
-        SELECT id AS "ID", name AS "Тип оборудования",
-               verification_interval_months AS "МПИ, мес.",
-               COALESCE(units, '') AS "Ед. изм.",
-               COALESCE(description, '') AS "Описание"
-        FROM equipment_types ORDER BY id
+        SELECT t.id AS "ID",
+               t.name AS "Тип оборудования",
+               t.verification_interval_months AS "МПИ, мес.",
+               COALESCE(vt.units, '—') AS "Ед. изм. (по приборам)",
+               COALESCE(t.description, '') AS "Описание"
+        FROM equipment_types t
+        LEFT JOIN v_report_by_types vt ON vt.id = t.id
+        ORDER BY t.id
         """
     )
 
@@ -223,13 +227,12 @@ def show_types():
         with st.form("add_type_form"):
             name = st.text_input("Название типа*")
             mpi = st.number_input("Межповерочный интервал (мес.)*", min_value=1, value=12, step=1)
-            units = st.text_input("Единицы измерения", placeholder="°C, %RH")
             desc = st.text_input("Описание")
             if st.form_submit_button("Сохранить", type="primary"):
                 if name.strip():
                     execute_query(
-                        "INSERT INTO equipment_types (name, verification_interval_months, units, description) VALUES (%s, %s, %s, %s)",
-                        (name.strip(), int(mpi), units.strip() or None, desc.strip() or None),
+                        "INSERT INTO equipment_types (name, verification_interval_months, description) VALUES (%s, %s, %s)",
+                        (name.strip(), int(mpi), desc.strip() or None),
                     )
                     st.rerun()
                 else:
@@ -254,9 +257,78 @@ def show_types():
         st.dataframe(df, hide_index=True)
 
 
+def show_parameters():
+    """5. Справочник измеряемых величин и единиц измерения (measurement_parameters)."""
+    df = fetch_df(
+        """
+        SELECT mp.id AS "ID",
+               mp.name AS "Измеряемая величина",
+               mp.unit AS "Ед. изм.",
+               COUNT(em.id)::int AS "Каналов СИ"
+        FROM measurement_parameters mp
+        LEFT JOIN equipment_measurements em ON em.parameter_id = mp.id
+        GROUP BY mp.id, mp.name, mp.unit
+        ORDER BY mp.id
+        """
+    )
+
+    h_title, h_add, h_del = st.columns([4.4, 1.7, 1.5], vertical_alignment="center")
+    h_title.subheader("Измеряемые величины")
+
+    with h_add.popover("Добавить величину", type="primary", width="stretch"):
+        with st.form("add_param_form"):
+            p_name = st.text_input("Измеряемая величина*", placeholder="Освещённость")
+            p_unit = st.text_input("Ед. изм.*", placeholder="лк")
+            if st.form_submit_button("Сохранить", type="primary"):
+                if not p_name.strip() or not p_unit.strip():
+                    st.error("Введите название величины и единицу измерения.")
+                else:
+                    try:
+                        execute_query(
+                            "INSERT INTO measurement_parameters (name, unit) VALUES (%s, %s)",
+                            (p_name.strip(), p_unit.strip()),
+                        )
+                        st.rerun()
+                    except psycopg.errors.UniqueViolation:
+                        st.error("Такая величина с этой единицей измерения уже есть в справочнике.")
+
+    with h_del.popover("Удалить величину", width="stretch"):
+        if not df.empty:
+            del_id = st.selectbox(
+                "Величина",
+                df["ID"].tolist(),
+                format_func=lambda x: (
+                    f"#{x} — {df.loc[df['ID'] == x, 'Измеряемая величина'].iloc[0]} "
+                    f"({df.loc[df['ID'] == x, 'Ед. изм.'].iloc[0]})"
+                ),
+                key="del_param",
+            )
+            if st.button("Подтвердить удаление", type="primary", key="btn_del_param"):
+                try:
+                    execute_query("DELETE FROM measurement_parameters WHERE id = %s", (int(del_id),))
+                    st.rerun()
+                except Exception:
+                    st.error("Нельзя удалить: эта величина используется в каналах приборов.")
+
+    with st.container(border=True):
+        search = st.text_input("Поиск по величине или ед. изм.", placeholder="Температура, мА, Ом...")
+        view_df = df
+        if search.strip():
+            mask = (
+                df["Измеряемая величина"].str.contains(search, case=False, na=False)
+                | df["Ед. изм."].str.contains(search, case=False, na=False)
+            )
+            view_df = df[mask]
+        st.dataframe(view_df, hide_index=True)
+
+
 @st.dialog("Добавить прибор КИПиА", width="large")
-def _add_equipment_dialog(types_df, depts_df, emps_df):
-    """Диалог добавления прибора вместе с произвольным числом измеряемых параметров."""
+def _add_equipment_dialog(types_df, params_df, depts_df, emps_df):
+    """Диалог добавления прибора с выбором величин из справочника (единицы подставляются по FK)."""
+    if params_df.empty:
+        st.error("Справочник «Измеряемые величины» пуст. Сначала добавьте хотя бы одну величину.")
+        return
+
     c1, c2 = st.columns(2)
     serial = c1.text_input("Заводской номер*", placeholder="AK-2026-2101", key="dlg_eq_serial")
     model = c2.text_input("Модель прибора*", placeholder="АКИП-2101", key="dlg_eq_model")
@@ -296,15 +368,17 @@ def _add_equipment_dialog(types_df, depts_df, emps_df):
         key="dlg_eq_emp",
     )
 
-    st.markdown("**Измеряемые параметры и диапазоны** *(нажмите «+» внизу таблицы, чтобы добавить канал)*")
+    param_labels = [f"{r['name']} ({r['unit']})" for _, r in params_df.iterrows()]
+    label_to_id = {f"{r['name']} ({r['unit']})": int(r["id"]) for _, r in params_df.iterrows()}
+
+    st.markdown("**Измеряемые параметры и диапазоны** *(выберите величину из списка — единица подтянется из справочника)*")
     starter_df = pd.DataFrame(
         [
             {
-                "Величина": "Напряжение постоянное",
+                "Величина (ед. изм.)": param_labels[0],
                 "От": 0.0,
-                "До": 1000.0,
-                "Ед. изм.": "В",
-                "Кл. точности": 0.05,
+                "До": 100.0,
+                "Кл. точности": 0.5,
             }
         ]
     )
@@ -315,10 +389,14 @@ def _add_equipment_dialog(types_df, depts_df, emps_df):
         width="stretch",
         key="dlg_eq_metrics",
         column_config={
-            "Величина": st.column_config.TextColumn("Измеряемая величина*", width="large"),
+            "Величина (ед. изм.)": st.column_config.SelectboxColumn(
+                "Измеряемая величина*",
+                options=param_labels,
+                required=True,
+                width="large",
+            ),
             "От": st.column_config.NumberColumn("От*", format="%.3f"),
             "До": st.column_config.NumberColumn("До*", format="%.3f"),
-            "Ед. изм.": st.column_config.TextColumn("Ед. изм.*", width="small"),
             "Кл. точности": st.column_config.NumberColumn("Кл. точности", min_value=0.001, format="%.3f"),
         },
     )
@@ -330,17 +408,17 @@ def _add_equipment_dialog(types_df, depts_df, emps_df):
 
         measurements = []
         for idx, r in edited_df.iterrows():
-            p_name = "" if pd.isna(r.get("Величина")) else str(r.get("Величина")).strip()
-            unit = "" if pd.isna(r.get("Ед. изм.")) else str(r.get("Ед. изм.")).strip()
+            raw_label = r.get("Величина (ед. изм.)")
+            p_label = "" if pd.isna(raw_label) else str(raw_label).strip()
             r_min = r.get("От")
             r_max = r.get("До")
             acc = r.get("Кл. точности")
 
             # Пропускаем полностью пустые добавленные строки
-            if not p_name and not unit and pd.isna(r_min) and pd.isna(r_max):
+            if not p_label and pd.isna(r_min) and pd.isna(r_max):
                 continue
-            if not p_name or not unit or pd.isna(r_min) or pd.isna(r_max):
-                st.error(f"Строка {idx + 1}: заполните величину, границы «От»/«До» и единицу измерения.")
+            if not p_label or p_label not in label_to_id or pd.isna(r_min) or pd.isna(r_max):
+                st.error(f"Строка {idx + 1}: выберите величину из списка и заполните границы «От»/«До».")
                 return
             r_min_f = float(r_min)
             r_max_f = float(r_max)
@@ -348,7 +426,7 @@ def _add_equipment_dialog(types_df, depts_df, emps_df):
                 st.error(f"Строка {idx + 1}: нижняя граница «От» ({r_min_f}) не может быть больше «До» ({r_max_f}).")
                 return
             acc_f = None if pd.isna(acc) else float(acc)
-            measurements.append((p_name, r_min_f, r_max_f, unit, acc_f))
+            measurements.append((label_to_id[p_label], r_min_f, r_max_f, acc_f))
 
         if not measurements:
             st.error("Добавьте хотя бы один измеряемый параметр.")
@@ -364,7 +442,7 @@ def _add_equipment_dialog(types_df, depts_df, emps_df):
 
 
 def show_equipment():
-    """5. Оборудование КИПиА (сводка всех измеряемых параметров прибора в одной строке)."""
+    """6. Оборудование КИПиА (сводка всех измеряемых параметров прибора в одной строке)."""
     df = fetch_df(
         """
         SELECT e.id AS "ID", e.serial_number AS "Зав. №", e.manufacturer AS "Производитель",
@@ -381,6 +459,7 @@ def show_equipment():
         """
     )
     types_df = fetch_df("SELECT id, name FROM equipment_types ORDER BY id")
+    params_df = fetch_df("SELECT id, name, unit FROM measurement_parameters ORDER BY id")
     depts_df = fetch_df("SELECT id, name FROM departments ORDER BY id")
     emps_df = fetch_df(
         "SELECT emp.id, p.last_name || ' ' || p.first_name AS name "
@@ -391,7 +470,7 @@ def show_equipment():
     h_title.subheader("Оборудование КИПиА")
 
     if h_add.button("Добавить", type="primary", width="stretch", key="btn_open_add_eq"):
-        _add_equipment_dialog(types_df, depts_df, emps_df)
+        _add_equipment_dialog(types_df, params_df, depts_df, emps_df)
 
     with h_edit.popover("Изменить / удалить", width="stretch"):
         if not df.empty:
@@ -432,60 +511,65 @@ def show_equipment():
 
 
 def show_measurements():
-    """6. Измеряемые параметры и диапазоны (8-я таблица equipment_measurements)."""
+    """7. Каналы и диапазоны СИ (таблица equipment_measurements)."""
     df = fetch_df(
         """
         SELECT m.id AS "ID",
                e.id AS "ID прибора",
                e.serial_number AS "Зав. №",
                e.model_name AS "Модель",
-               m.parameter_name AS "Измеряемая величина",
+               mp.name AS "Измеряемая величина",
                m.range_min AS "От",
                m.range_max AS "До",
-               m.unit AS "Ед. изм.",
+               mp.unit AS "Ед. изм.",
                m.accuracy_class AS "Кл. точности"
         FROM equipment_measurements m
         JOIN equipment e ON m.equipment_id = e.id
+        JOIN measurement_parameters mp ON m.parameter_id = mp.id
         ORDER BY e.id, m.id
         """
     )
     eq_df = fetch_df("SELECT id, serial_number, model_name FROM equipment ORDER BY id")
+    params_df = fetch_df("SELECT id, name, unit FROM measurement_parameters ORDER BY id")
 
     h_title, h_add, h_del = st.columns([4.4, 1.7, 1.5], vertical_alignment="center")
-    h_title.subheader("Измеряемые параметры")
+    h_title.subheader("Каналы и диапазоны СИ")
 
-    with h_add.popover("Добавить параметр", type="primary", width="stretch"):
+    with h_add.popover("Добавить канал", type="primary", width="stretch"):
         with st.form("add_metric_form"):
             eq_id = st.selectbox(
                 "Прибор",
                 eq_df["id"].tolist(),
                 format_func=lambda x: f"#{x} — {eq_df.loc[eq_df['id'] == x, 'model_name'].iloc[0]}",
             )
-            p_name = st.text_input("Измеряемая величина*", placeholder="Сопротивление")
+            param_id = st.selectbox(
+                "Измеряемая величина*",
+                params_df["id"].tolist(),
+                format_func=lambda x: (
+                    f"{params_df.loc[params_df['id'] == x, 'name'].iloc[0]} "
+                    f"({params_df.loc[params_df['id'] == x, 'unit'].iloc[0]})"
+                ),
+            )
             c1, c2 = st.columns(2)
             r_min = c1.number_input("От*", value=0.0, format="%.3f")
             r_max = c2.number_input("До*", value=100.0, format="%.3f")
-            c3, c4 = st.columns(2)
-            unit = c3.text_input("Ед. изм.*", placeholder="Ом")
-            acc = c4.number_input("Кл. точности", min_value=0.001, value=0.5, format="%.3f")
+            acc = st.number_input("Кл. точности", min_value=0.001, value=0.5, format="%.3f")
             if st.form_submit_button("Сохранить", type="primary"):
-                if not p_name.strip() or not unit.strip():
-                    st.error("Укажите величину и единицу измерения.")
-                elif float(r_min) > float(r_max):
+                if float(r_min) > float(r_max):
                     st.error("Нижняя граница «От» не может быть больше «До».")
                 else:
                     execute_query(
                         """
                         INSERT INTO equipment_measurements (
-                            equipment_id, parameter_name, range_min, range_max, unit, accuracy_class
+                            equipment_id, parameter_id, range_min, range_max, accuracy_class
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s)
                         """,
-                        (int(eq_id), p_name.strip(), float(r_min), float(r_max), unit.strip(), float(acc)),
+                        (int(eq_id), int(param_id), float(r_min), float(r_max), float(acc)),
                     )
                     st.rerun()
 
-    with h_del.popover("Удалить параметр", width="stretch"):
+    with h_del.popover("Удалить канал", width="stretch"):
         if not df.empty:
             del_id = st.selectbox(
                 "Канал измерения",
@@ -520,7 +604,7 @@ def show_measurements():
 
 
 def show_statuses():
-    """6. Статусы и закрепление оборудования."""
+    """8. Статусы и закрепление оборудования."""
     df = fetch_df(
         """
         SELECT s.id AS "ID", e.serial_number AS "Зав. №", e.model_name AS "Модель",
@@ -593,7 +677,7 @@ def show_statuses():
 
 
 def show_verifications():
-    """7. История поверок."""
+    """9. История поверок."""
     df = fetch_df(
         """
         SELECT v.id AS "ID", e.serial_number AS "Зав. №", e.model_name AS "Модель",

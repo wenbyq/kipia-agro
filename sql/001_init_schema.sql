@@ -30,16 +30,23 @@ CREATE TABLE employees (
     hire_date     DATE
 );
 
--- 4. Типы приборов КИПиА
+-- 4. Типы приборов КИПиА (без дублирования единиц измерения)
 CREATE TABLE equipment_types (
     id                           SERIAL PRIMARY KEY,
     name                         VARCHAR(100) NOT NULL,
     verification_interval_months INTEGER NOT NULL,
-    units                        VARCHAR(50),
     description                  TEXT
 );
 
--- 5. Оборудование (конкретные приборы)
+-- 5. Справочник измеряемых величин и единиц измерения (строгая 3НФ)
+CREATE TABLE measurement_parameters (
+    id   SERIAL PRIMARY KEY,
+    name VARCHAR(80) NOT NULL,
+    unit VARCHAR(20) NOT NULL,
+    UNIQUE (name, unit)
+);
+
+-- 6. Оборудование (конкретные приборы)
 CREATE TABLE equipment (
     id                SERIAL PRIMARY KEY,
     serial_number     VARCHAR(50) NOT NULL,
@@ -52,19 +59,18 @@ CREATE TABLE equipment (
     daily_hours       NUMERIC(4, 1) DEFAULT 16
 );
 
--- 6. Измеряемые параметры и диапазоны приборов (1:M к equipment, строгая 1НФ)
+-- 7. Измеряемые параметры и диапазоны приборов (1:M к equipment, ссылка на measurement_parameters)
 CREATE TABLE equipment_measurements (
     id             SERIAL PRIMARY KEY,
     equipment_id   INTEGER NOT NULL REFERENCES equipment(id),
-    parameter_name VARCHAR(80) NOT NULL,
+    parameter_id   INTEGER NOT NULL REFERENCES measurement_parameters(id),
     range_min      NUMERIC(12, 3) NOT NULL,
     range_max      NUMERIC(12, 3) NOT NULL,
-    unit           VARCHAR(20) NOT NULL,
     accuracy_class NUMERIC(6, 3),
     CHECK (range_min <= range_max)
 );
 
--- 7. Статусы и закрепление приборов
+-- 8. Статусы и закрепление приборов
 CREATE TABLE equipment_statuses (
     id            SERIAL PRIMARY KEY,
     equipment_id  INTEGER REFERENCES equipment(id),
@@ -75,7 +81,7 @@ CREATE TABLE equipment_statuses (
     comment       TEXT
 );
 
--- 8. История поверок
+-- 9. История поверок
 CREATE TABLE verification_histories (
     id                 SERIAL PRIMARY KEY,
     equipment_id       INTEGER REFERENCES equipment(id),
